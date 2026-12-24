@@ -1,5 +1,5 @@
 // Command dlnote reads the ELF notes that list the libraries a binary loads
-// with dlopen().
+// with dlopen(), and checks that a root filesystem provides them.
 package main
 
 import (
@@ -17,22 +17,32 @@ import (
 )
 
 const usage = `usage: dlnote read [--json] BINARY...
+       dlnote check --root DIR
 
 read prints the dlopen notes of each binary. Warnings and errors go to
 standard error.
 
   --json  print one JSON object per binary, one per line
 
-Exit codes:
-  0  every binary has a dlopen note
-  1  at least one binary has no dlopen note
-  2  the arguments are wrong, or dlnote could not read a binary or its notes
+  Exit codes:
+    0  every binary has a dlopen note
+    1  at least one binary has no dlopen note
+    2  the arguments are wrong, or dlnote could not read a binary or its notes
+
+check reports the libraries that the binaries under DIR need and that DIR does
+not provide. DIR is the root directory of a system or of an unpacked image.
+
+  Exit codes:
+    0  no executable is broken; there can be warnings
+    1  at least one executable can't load a library that it needs
+    2  the arguments are wrong, or dlnote could not check a file
 `
 
 const (
-	exitOK     = 0
-	exitNoNote = 1
-	exitError  = 2
+	exitOK      = 0
+	exitNoNote  = 1 // read
+	exitMissing = 1 // check
+	exitError   = 2
 )
 
 func main() {
@@ -47,12 +57,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "read":
 		return runRead(args[1:], stdout, stderr)
+	case "check":
+		return runCheck(args[1:], stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
 	}
 	fmt.Fprintf(stderr, "dlnote: unknown command %q\n%s", args[0], usage)
 	return exitError
+}
+
+// parseFlags returns false and an exit code if the command must stop.
+func parseFlags(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) (int, bool) {
+	flags.SetOutput(io.Discard) // print one usage for all commands
+	err := flags.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(stdout, usage)
+		return exitOK, false
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "dlnote: %v\n%s", err, usage)
+		return exitError, false
+	}
+	return 0, true
 }
 
 // result is the output of read --json for one binary.
@@ -65,14 +92,9 @@ type result struct {
 
 func runRead(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("read", flag.ContinueOnError)
-	flags.SetOutput(io.Discard) // run prints its own usage
 	asJSON := flags.Bool("json", false, "")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprint(stdout, usage)
-		return exitOK
-	} else if err != nil {
-		fmt.Fprintf(stderr, "dlnote: %v\n%s", err, usage)
-		return exitError
+	if code, ok := parseFlags(flags, args, stdout, stderr); !ok {
+		return code
 	}
 	if flags.NArg() == 0 {
 		fmt.Fprintf(stderr, "dlnote: read needs at least one binary\n%s", usage)

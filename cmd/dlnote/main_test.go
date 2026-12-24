@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -69,6 +70,89 @@ func TestRun(t *testing.T) {
 		t.Run(tt.args, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			if code := run(strings.Fields(tt.args), &stdout, &stderr); code != tt.code {
+				t.Errorf("exit code %d, want %d", code, tt.code)
+			}
+			if stdout.String() != tt.stdout {
+				t.Errorf("stdout:\n%s\nwant:\n%s", &stdout, tt.stdout)
+			}
+			if tt.stderr == "" && stderr.Len() > 0 || !strings.Contains(stderr.String(), tt.stderr) {
+				t.Errorf("stderr %q, want %q", &stderr, tt.stderr)
+			}
+		})
+	}
+}
+
+func TestRunCheck(t *testing.T) {
+	t.Chdir(t.TempDir())
+	exe := func(needed ...string) elftest.File {
+		return elftest.File{Dynamic: &elftest.Dynamic{PIE: true, Needed: needed}}
+	}
+	lib := func(needed ...string) elftest.File {
+		return elftest.File{Dynamic: &elftest.Dynamic{Needed: needed}}
+	}
+	dlopen := func(f elftest.File, json string) elftest.File {
+		f.Chunks = append(f.Chunks, note(json))
+		return f
+	}
+	const optional = `[{"soname":["libx.so.2","libx.so.1"],"feature":"x"}]`
+	for name, f := range map[string]elftest.File{
+		"good/bin/a":              exe("liba.so"),
+		"good/lib/liba.so":        lib(),
+		"warnings/bin/a":          dlopen(exe(), optional),
+		"warnings/lib/plugin.so":  lib("liba.so"),
+		"missing/bin/a":           exe("liba.so", "libb.so"),
+		"missing/bin/b":           exe("liba.so"),
+		"missing/lib/liba.so":     lib("libc.so"),
+		"required/bin/a":          dlopen(exe(), `[{"soname":["libx.so.1"],"priority":"required"}]`),
+		"hostile/bin/a\x1b[2J":    exe("lib\x1b[31m.so"),
+		"unreadable/bin/a":        exe("liba.so"),
+		"unreadable/bin/bad-note": dlopen(exe(), `[{}]`),
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, name, f.Bytes())
+	}
+	if err := os.Mkdir("empty", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		args   string
+		code   int
+		stdout string // exact
+		stderr string // substring; empty means no output
+	}{
+		{"--root good", 0, "checked 1 executables and 1 libraries: 0 missing, 0 warnings\n", ""},
+		{"--root warnings", 0, `warning: /bin/a needs libx.so.2 | libx.so.1 (dlopen, recommended, feature x)
+warning: /lib/plugin.so needs liba.so; no executable loads this file
+checked 1 executables and 1 libraries: 0 missing, 2 warnings
+`, ""},
+		{"--root missing", 1, `missing: /bin/a needs libb.so
+missing: /lib/liba.so needs libc.so; loaded by /bin/a and 1 more
+checked 2 executables and 1 libraries: 2 missing, 0 warnings
+`, ""},
+		{"--root required", 1, `missing: /bin/a needs libx.so.1 (dlopen, required)
+checked 1 executables and 0 libraries: 1 missing, 0 warnings
+`, ""},
+		{"--root hostile", 1, `missing: "/bin/a\x1b[2J" needs "lib\x1b[31m.so"
+checked 1 executables and 0 libraries: 1 missing, 0 warnings
+`, ""},
+		{"--root unreadable", 2, `missing: /bin/a needs liba.so
+checked 1 executables and 0 libraries: 1 missing, 0 warnings
+`, "dlnote: /bin/bad-note: dlopen note"},
+		{"--root empty", 2, "", "no ELF executable or library"},
+		{"--root nowhere", 2, "", "no such file"},
+		{"--root good/bin/a", 2, "", "not a directory"},
+		{"--root good good", 2, "", "no other argument"},
+		{"good", 2, "", "needs --root DIR"},
+		{"", 2, "", "needs --root DIR"},
+		{"--help", 0, usage, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.args, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(append([]string{"check"}, strings.Fields(tt.args)...), &stdout, &stderr); code != tt.code {
 				t.Errorf("exit code %d, want %d", code, tt.code)
 			}
 			if stdout.String() != tt.stdout {
