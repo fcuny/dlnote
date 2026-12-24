@@ -5,14 +5,28 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"slices"
 )
 
-// File describes an ELF file that holds only the given chunks.
+// File describes an ELF file that holds only dynamic linking data and the
+// given chunks.
 type File struct {
-	Class  elf.Class        // default ELFCLASS64
-	Order  binary.ByteOrder // default little endian
-	Type   elf.Type         // default ET_DYN
-	Chunks []Chunk
+	Class   elf.Class        // default ELFCLASS64
+	Order   binary.ByteOrder // default little endian
+	Machine elf.Machine      // default EM_X86_64
+	Type    elf.Type         // default ET_DYN
+	Interp  string           // adds PT_INTERP
+	Dynamic *Dynamic         // adds a dynamic section and PT_DYNAMIC
+	Chunks  []Chunk          // with a Dynamic, each one needs a section
+
+	NoSectionHeaders bool
+}
+
+// Dynamic is the content of the dynamic section.
+type Dynamic struct {
+	Needed                 []string
+	Soname, Rpath, Runpath string
+	PIE                    bool // sets DF_1_PIE
 }
 
 // Chunk is a piece of data with a section header and a program header.
@@ -24,6 +38,9 @@ type Chunk struct {
 	Flags     elf.SectionFlag
 	NoSegment bool   // leave out the PT_NOTE header
 	Size      uint64 // size to claim in both headers, if not len(Data)
+
+	segment elf.ProgType // default PT_NOTE
+	link    uint32
 }
 
 // Note returns one note, padded to 4 bytes. The name gets a trailing NUL.
@@ -55,6 +72,22 @@ func (f File) Bytes() []byte {
 	if f.Type == elf.ET_NONE {
 		f.Type = elf.ET_DYN
 	}
+	if f.Machine == elf.EM_NONE {
+		f.Machine = elf.EM_X86_64
+	}
+	chunks := slices.Clone(f.Chunks)
+	if f.Interp != "" {
+		chunks = append(chunks, Chunk{Section: ".interp", Type: elf.SHT_PROGBITS, segment: elf.PT_INTERP, Data: []byte(f.Interp + "\x00")})
+	}
+	if f.Dynamic != nil {
+		dynamic, dynstr := f.Dynamic.encode(f.Class, f.Order)
+		chunks = append(chunks,
+			Chunk{Section: ".dynstr", Type: elf.SHT_STRTAB, NoSegment: true, Data: dynstr},
+			// Section 0 is empty, so .dynstr has index len(chunks)+1.
+			Chunk{Section: ".dynamic", Type: elf.SHT_DYNAMIC, segment: elf.PT_DYNAMIC, Align: 8, Data: dynamic, link: uint32(len(chunks) + 1)},
+		)
+	}
+
 	ehsize, phsize, shsize := binary.Size(elf.Header64{}), binary.Size(elf.Prog64{}), binary.Size(elf.Section64{})
 	if f.Class == elf.ELFCLASS32 {
 		ehsize, phsize, shsize = binary.Size(elf.Header32{}), binary.Size(elf.Prog32{}), binary.Size(elf.Section32{})
@@ -69,12 +102,15 @@ func (f File) Bytes() []byte {
 	}
 	var progs []elf.Prog64
 	sections := []elf.Section64{{}}
-	for _, c := range f.Chunks {
+	for _, c := range chunks {
 		if c.Align == 0 {
 			c.Align = 4
 		}
 		if c.Type == elf.SHT_NULL {
 			c.Type = elf.SHT_NOTE
+		}
+		if c.segment == elf.PT_NULL {
+			c.segment = elf.PT_NOTE
 		}
 		if c.Size == 0 {
 			c.Size = uint64(len(c.Data))
@@ -85,12 +121,12 @@ func (f File) Bytes() []byte {
 		if c.Section != "" {
 			sections = append(sections, elf.Section64{
 				Name: addName(c.Section), Type: uint32(c.Type), Flags: uint64(c.Flags),
-				Off: off, Size: c.Size, Addralign: c.Align,
+				Off: off, Size: c.Size, Link: c.link, Addralign: c.Align,
 			})
 		}
 		if !c.NoSegment {
 			progs = append(progs, elf.Prog64{
-				Type: uint32(elf.PT_NOTE), Flags: uint32(elf.PF_R),
+				Type: uint32(c.segment), Flags: uint32(elf.PF_R),
 				Off: off, Filesz: c.Size, Memsz: c.Size, Align: c.Align,
 			})
 		}
@@ -123,15 +159,18 @@ func (f File) Bytes() []byte {
 		}
 		put(elf.Section32{
 			Name: s.Name, Type: s.Type, Flags: uint32(s.Flags),
-			Off: uint32(s.Off), Size: uint32(s.Size), Addralign: uint32(s.Addralign),
+			Off: uint32(s.Off), Size: uint32(s.Size), Link: s.Link, Addralign: uint32(s.Addralign),
 		})
 	}
 
 	h := elf.Header64{
-		Type: uint16(f.Type), Machine: uint16(elf.EM_X86_64), Version: uint32(elf.EV_CURRENT),
+		Type: uint16(f.Type), Machine: uint16(f.Machine), Version: uint32(elf.EV_CURRENT),
 		Phoff: uint64(len(body)), Shoff: uint64(len(body) + len(progs)*phsize),
 		Ehsize: uint16(ehsize), Phentsize: uint16(phsize), Phnum: uint16(len(progs)),
 		Shentsize: uint16(shsize), Shnum: uint16(len(sections)), Shstrndx: uint16(len(sections) - 1),
+	}
+	if f.NoSectionHeaders {
+		h.Shoff, h.Shnum, h.Shstrndx = 0, 0, 0
 	}
 	copy(h.Ident[:], elf.ELFMAG)
 	h.Ident[elf.EI_CLASS] = byte(f.Class)
@@ -155,4 +194,37 @@ func (f File) Bytes() []byte {
 	}
 	copy(body, header.Bytes())
 	return append(body, tables.Bytes()...)
+}
+
+func (d Dynamic) encode(class elf.Class, order binary.ByteOrder) (dynamic, dynstr []byte) {
+	dynstr = []byte{0}
+	put := func(tag elf.DynTag, val uint64) {
+		b := make([]byte, 16)
+		if class == elf.ELFCLASS32 {
+			b = b[:8]
+			order.PutUint32(b, uint32(tag))
+			order.PutUint32(b[4:], uint32(val))
+		} else {
+			order.PutUint64(b, uint64(tag))
+			order.PutUint64(b[8:], val)
+		}
+		dynamic = append(dynamic, b...)
+	}
+	putString := func(tag elf.DynTag, s string) {
+		if s != "" {
+			put(tag, uint64(len(dynstr)))
+			dynstr = append(dynstr, s+"\x00"...)
+		}
+	}
+	for _, n := range d.Needed {
+		putString(elf.DT_NEEDED, n)
+	}
+	putString(elf.DT_SONAME, d.Soname)
+	putString(elf.DT_RPATH, d.Rpath)
+	putString(elf.DT_RUNPATH, d.Runpath)
+	if d.PIE {
+		put(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
+	}
+	put(elf.DT_NULL, 0)
+	return dynamic, dynstr
 }
