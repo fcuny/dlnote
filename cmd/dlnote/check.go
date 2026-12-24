@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -60,33 +61,44 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
+// maxFiles is the number of files that the text output names for a library.
+const maxFiles = 3
+
 func printFinding(w io.Writer, f check.Finding) {
 	level := "missing"
 	if f.Warning {
 		level = "warning"
 	}
-	var sonames []string
+	var sonames, files []string
 	for _, s := range f.Soname {
 		sonames = append(sonames, printable(s))
 	}
-	fmt.Fprintf(w, "%s: %s needs %s", level, printable(f.File), strings.Join(sonames, " | "))
-	if f.Priority != "" {
-		fmt.Fprintf(w, " (dlopen, %s", f.Priority)
-		if f.Feature != "" {
-			fmt.Fprintf(w, ", feature %s", printable(f.Feature))
+	for _, file := range f.Files {
+		// A file can need the same library for several features.
+		if path := printable(file.Path); !slices.Contains(files, path) {
+			files = append(files, path)
 		}
-		fmt.Fprint(w, ")")
 	}
-	switch n := len(f.Executables); {
-	case n == 0:
-		fmt.Fprint(w, "; no executable loads this file")
-	case f.Executables[0] == f.File && n == 1:
-	case n == 1:
-		fmt.Fprintf(w, "; loaded by %s", printable(f.Executables[0]))
-	default:
-		fmt.Fprintf(w, "; loaded by %s and %d more", printable(f.Executables[0]), n-1)
+	more := ""
+	if n := len(files) - maxFiles; n > 0 {
+		files = files[:maxFiles]
+		more = fmt.Sprintf(" and %d more", n)
 	}
-	fmt.Fprintln(w)
+	fmt.Fprintf(w, "%s: %s%s, needed by %s%s\n", level, strings.Join(sonames, " | "), reason(f), strings.Join(files, ", "), more)
+}
+
+// reason says how a library is needed, unless the plain answer is enough: an
+// executable links to it.
+func reason(f check.Finding) string {
+	switch first := f.Files[0]; {
+	case first.Priority != "" && len(first.Executables) > 0:
+		return fmt.Sprintf(" (dlopen, %s)", first.Priority)
+	case len(first.Executables) == 0:
+		return " (no executable loads the files that need it)"
+	case first.Warning:
+		return " (behind an optional dependency)"
+	}
+	return ""
 }
 
 // printable quotes a string that could confuse a terminal. File names and

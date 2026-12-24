@@ -18,28 +18,54 @@ import (
 
 // Report is the result of Run.
 type Report struct {
-	Executables int
-	Libraries   int
-	Findings    []Finding // failures first
+	Executables int       `json:"executables"`
+	Libraries   int       `json:"libraries"`
+	Findings    []Finding `json:"findings"` // failures first
 	// Errors lists files that Run could not check.
-	Errors []error
+	Errors []error `json:"-"`
 }
 
-// Finding is a missing dependency of one file.
+// Finding is a missing library.
 type Finding struct {
-	// File needs the dependency. The path is absolute, inside the root.
-	File string
 	// Soname lists the alternatives. All of them are missing.
-	Soname []string
+	Soname []string `json:"soname"`
+	// Warning is false if an executable is broken without the library.
+	Warning bool `json:"warning"`
+	// Files need the library. Those that matter most come first.
+	Files []File `json:"files"`
+}
+
+// File is an executable or library that needs a missing library.
+type File struct {
+	Path string `json:"path"` // absolute, inside the root
+	// Warning is false if an executable is broken without the library.
+	Warning bool `json:"warning"`
 	// Feature and Priority come from the dlopen note. Priority is empty for a
 	// DT_NEEDED entry.
-	Feature  string
-	Priority dlnote.Priority
-	// Warning is false if the dependency breaks an executable.
-	Warning bool
-	// Executables lists the executables that load File, including File if it
-	// is one. It is empty if Run found none.
-	Executables []string
+	Feature  string          `json:"feature,omitzero"`
+	Priority dlnote.Priority `json:"priority,omitzero"`
+	// Executables lists the executables that load the file, including the file
+	// if it is one. It is empty if Run found none.
+	Executables []string `json:"executables"`
+}
+
+// compare sorts the files that matter most first.
+func (f File) compare(other File) int {
+	rank := func(f File) int {
+		n := slices.Index([]dlnote.Priority{"", dlnote.Required, dlnote.Recommended, dlnote.Suggested}, f.Priority)
+		if len(f.Executables) == 0 {
+			n += 10
+		}
+		if f.Warning {
+			n += 100
+		}
+		return n
+	}
+	return cmp.Or(
+		cmp.Compare(rank(f), rank(other)),
+		cmp.Compare(f.Path, other.Path),
+		cmp.Compare(f.Feature, other.Feature),
+	)
 }
 
 // Run checks every ELF executable and library in fsys.
@@ -56,11 +82,11 @@ type Finding struct {
 // Run returns an error if it can't check fsys at all.
 func Run(fsys fs.FS) (*Report, error) {
 	c := &checker{
-		fsys:     fsys,
-		objects:  map[string]*object{},
-		lookups:  map[string]*object{},
-		reached:  map[*object]bool{},
-		findings: map[string]*Finding{},
+		fsys:    fsys,
+		objects: map[string]*object{},
+		lookups: map[string]*object{},
+		reached: map[*object]bool{},
+		missing: map[string]*missing{},
 	}
 	var err error
 	if c.confDirs, err = ldSoConf(fsys, "/etc/ld.so.conf"); err != nil {
@@ -89,24 +115,36 @@ func Run(fsys fs.FS) (*Report, error) {
 		}
 	}
 
-	for _, f := range c.findings {
-		report.Findings = append(report.Findings, *f)
+	report.Findings = c.group()
+	return report, nil
+}
+
+// group returns one finding for each missing library.
+func (c *checker) group() []Finding {
+	groups := map[string]*Finding{}
+	for _, m := range c.missing {
+		key := fmt.Sprintf("%q", m.soname)
+		if groups[key] == nil {
+			groups[key] = &Finding{Soname: m.soname}
+		}
+		groups[key].Files = append(groups[key].Files, m.File)
 	}
-	slices.SortFunc(report.Findings, func(a, b Finding) int {
+	var findings []Finding
+	for _, f := range groups {
+		slices.SortFunc(f.Files, File.compare)
+		f.Warning = f.Files[0].Warning
+		findings = append(findings, *f)
+	}
+	slices.SortFunc(findings, func(a, b Finding) int {
 		if a.Warning != b.Warning {
 			if b.Warning {
 				return -1
 			}
 			return 1
 		}
-		return cmp.Or(
-			cmp.Compare(a.File, b.File),
-			slices.Compare(a.Soname, b.Soname),
-			cmp.Compare(a.Feature, b.Feature),
-			cmp.Compare(a.Priority, b.Priority),
-		)
+		return slices.Compare(a.Soname, b.Soname)
 	})
-	return report, nil
+	return findings
 }
 
 type checker struct {
@@ -115,7 +153,13 @@ type checker struct {
 	objects  map[string]*object // by path without symlinks
 	lookups  map[string]*object // by path before resolving symlinks
 	reached  map[*object]bool   // loaded by at least one executable
-	findings map[string]*Finding
+	missing  map[string]*missing
+}
+
+// missing is one dependency of one file.
+type missing struct {
+	File
+	soname []string
 }
 
 // readObjects fills c.objects. The returned slice has the files that it could
@@ -127,7 +171,7 @@ func (c *checker) readObjects() ([]error, error) {
 			if name == "." {
 				return err
 			}
-			errs = append(errs, err)
+			errs = append(errs, fileError(name, err))
 			return nil
 		}
 		switch name {
@@ -143,13 +187,22 @@ func (c *checker) readObjects() ([]error, error) {
 		}
 		o, err := readObject(c.fsys, name)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("/%s: %w", name, err))
+			errs = append(errs, fileError(name, err))
 		} else if o != nil {
 			c.objects[name] = o
 		}
 		return nil
 	})
 	return errs, err
+}
+
+// fileError names the file by its path inside the root. The path in a
+// PathError can be relative, or a path of the host.
+func fileError(name string, err error) error {
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("/%s: %w", name, err)
 }
 
 // mapping is an object that a process has loaded.
@@ -262,17 +315,17 @@ func (c *checker) checkAlone(o *object) {
 }
 
 // report records a missing dependency. Several executables can load the same
-// library, so it merges findings that differ only in the executable.
+// library, so it merges reports that differ only in the executable.
 func (c *checker) report(o *object, d dlnote.Dep, warning bool, executable *object) {
 	key := fmt.Sprintf("%q %q %q %q", o.path, d.Soname, d.Feature, d.Priority)
-	f := c.findings[key]
-	if f == nil {
-		f = &Finding{File: "/" + o.path, Soname: d.Soname, Feature: d.Feature, Priority: d.Priority, Warning: warning}
-		c.findings[key] = f
+	m := c.missing[key]
+	if m == nil {
+		m = &missing{File{Path: "/" + o.path, Warning: warning, Feature: d.Feature, Priority: d.Priority}, d.Soname}
+		c.missing[key] = m
 	}
-	f.Warning = f.Warning && warning
-	if executable != nil && !slices.Contains(f.Executables, "/"+executable.path) {
-		f.Executables = append(f.Executables, "/"+executable.path)
+	m.Warning = m.Warning && warning
+	if executable != nil && !slices.Contains(m.Executables, "/"+executable.path) {
+		m.Executables = append(m.Executables, "/"+executable.path)
 	}
 }
 

@@ -53,16 +53,19 @@ func link(target string) *fstest.MapFile {
 
 func text(s string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(s), Mode: 0o644} }
 
-// summary puts each finding on a line: severity, file, sonames, executables.
+// summary puts each file of each finding on a line: severity, file, sonames,
+// executables.
 func summary(r *Report) []string {
 	var lines []string
-	for _, f := range r.Findings {
-		severity := "fail"
-		if f.Warning {
-			severity = "warn"
+	for _, finding := range r.Findings {
+		for _, f := range finding.Files {
+			severity := "fail"
+			if f.Warning {
+				severity = "warn"
+			}
+			lines = append(lines, fmt.Sprintf("%s %s %s %s",
+				severity, f.Path, strings.Join(finding.Soname, "|"), strings.Join(f.Executables, ",")))
 		}
-		lines = append(lines, fmt.Sprintf("%s %s %s %s",
-			severity, f.File, strings.Join(f.Soname, "|"), strings.Join(f.Executables, ",")))
 	}
 	return lines
 }
@@ -296,5 +299,60 @@ func TestRunStaysInRoot(t *testing.T) {
 	}
 	if got, want := summary(r), []string{"fail /a liba.so /a", "fail /a libb.so /a"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestRunGroups(t *testing.T) {
+	r, err := Run(fstest.MapFS{
+		"bin/a":      file("exe", `[{"soname":["libx.so"],"priority":"suggested","feature":"a"}]`),
+		"bin/b":      file("exe", `[{"soname":["libx.so"],"feature":"b"}]`),
+		"bin/c":      file("exe liby.so"),
+		"bin/d":      file("exe", `[{"soname":["liby.so"]}]`),
+		"lib/z/p.so": file("libx.so liby.so"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Finding{
+		{Soname: []string{"liby.so"}, Files: []File{
+			{Path: "/bin/c", Executables: []string{"/bin/c"}},
+			{Path: "/bin/d", Warning: true, Priority: "recommended", Executables: []string{"/bin/d"}},
+			{Path: "/lib/z/p.so", Warning: true},
+		}},
+		{Soname: []string{"libx.so"}, Warning: true, Files: []File{
+			{Path: "/bin/b", Warning: true, Feature: "b", Priority: "recommended", Executables: []string{"/bin/b"}},
+			{Path: "/bin/a", Warning: true, Feature: "a", Priority: "suggested", Executables: []string{"/bin/a"}},
+			{Path: "/lib/z/p.so", Warning: true},
+		}},
+	}
+	if !reflect.DeepEqual(r.Findings, want) {
+		t.Errorf("got  %+v\nwant %+v", r.Findings, want)
+	}
+}
+
+func TestErrorPath(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read every directory")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "a", "locked")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	r, err := Run(root.FS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Errors) != 1 || r.Errors[0].Error() != "/a/locked: permission denied" {
+		t.Errorf("got %q", r.Errors)
 	}
 }

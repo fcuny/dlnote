@@ -106,6 +106,13 @@ func TestRunCheck(t *testing.T) {
 		"required/bin/a":          dlopen(exe(), `[{"soname":["libx.so.1"],"priority":"required"}]`),
 		"hostile/bin/a\x1b[2J":    exe("lib\x1b[31m.so"),
 		"unreadable/bin/a":        exe("liba.so"),
+		"many/bin/a":              dlopen(exe(), `[{"soname":["liba.so"],"feature":"x"},{"soname":["liba.so"],"feature":"y"}]`),
+		"many/bin/b":              dlopen(exe(), `[{"soname":["liba.so"]}]`),
+		"many/bin/c":              dlopen(exe(), `[{"soname":["liba.so"]}]`),
+		"many/bin/d":              dlopen(exe(), `[{"soname":["liba.so"],"priority":"suggested"}]`),
+		"many/bin/e":              dlopen(exe(), `[{"soname":["liba.so"],"priority":"suggested"}]`),
+		"optional/bin/a":          dlopen(exe(), optional),
+		"optional/lib/libx.so.1":  lib("liba.so"),
 		"unreadable/bin/bad-note": dlopen(exe(), `[{}]`),
 	} {
 		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
@@ -124,21 +131,27 @@ func TestRunCheck(t *testing.T) {
 		stderr string // substring; empty means no output
 	}{
 		{"--root good", 0, "checked 1 executables and 1 libraries: 0 missing, 0 warnings\n", ""},
-		{"--root warnings", 0, `warning: /bin/a needs libx.so.2 | libx.so.1 (dlopen, recommended, feature x)
-warning: /lib/plugin.so needs liba.so; no executable loads this file
+		{"--root warnings", 0, `warning: liba.so (no executable loads the files that need it), needed by /lib/plugin.so
+warning: libx.so.2 | libx.so.1 (dlopen, recommended), needed by /bin/a
 checked 1 executables and 1 libraries: 0 missing, 2 warnings
 `, ""},
-		{"--root missing", 1, `missing: /bin/a needs libb.so
-missing: /lib/liba.so needs libc.so; loaded by /bin/a and 1 more
+		{"--root missing", 1, `missing: libb.so, needed by /bin/a
+missing: libc.so, needed by /lib/liba.so
 checked 2 executables and 1 libraries: 2 missing, 0 warnings
 `, ""},
-		{"--root required", 1, `missing: /bin/a needs libx.so.1 (dlopen, required)
+		{"--root required", 1, `missing: libx.so.1 (dlopen, required), needed by /bin/a
 checked 1 executables and 0 libraries: 1 missing, 0 warnings
 `, ""},
-		{"--root hostile", 1, `missing: "/bin/a\x1b[2J" needs "lib\x1b[31m.so"
+		{"--root hostile", 1, `missing: "lib\x1b[31m.so", needed by "/bin/a\x1b[2J"
 checked 1 executables and 0 libraries: 1 missing, 0 warnings
 `, ""},
-		{"--root unreadable", 2, `missing: /bin/a needs liba.so
+		{"--root many", 0, `warning: liba.so (dlopen, recommended), needed by /bin/a, /bin/b, /bin/c and 2 more
+checked 5 executables and 0 libraries: 0 missing, 1 warnings
+`, ""},
+		{"--root optional", 0, `warning: liba.so (behind an optional dependency), needed by /lib/libx.so.1
+checked 1 executables and 1 libraries: 0 missing, 1 warnings
+`, ""},
+		{"--root unreadable", 2, `missing: liba.so, needed by /bin/a
 checked 1 executables and 0 libraries: 1 missing, 0 warnings
 `, "dlnote: /bin/bad-note: dlopen note"},
 		{"--root empty", 2, "", "no ELF executable or library"},
