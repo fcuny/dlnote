@@ -1,7 +1,8 @@
 # dlnote
 
 dlnote reads the ELF notes that list the libraries a binary loads with
-`dlopen()`. It is a Go library and a command.
+`dlopen()`, and checks that a root filesystem provides them. It is a Go library
+and a command.
 
 A library loaded with `dlopen()` does not appear in the ELF dependencies of the
 binary, so a missing one shows up only at run time.
@@ -10,10 +11,11 @@ defines a note, `.note.dlopen`, where a binary declares these libraries.
 
 This project is an experiment. The API can change.
 
-## Command
+Build the command with `go build ./cmd/dlnote`.
+
+## Read the notes of a binary
 
 ```sh
-go build ./cmd/dlnote
 ./dlnote read /usr/lib64/libsystemd.so.0
 ```
 
@@ -44,6 +46,64 @@ a note, or misread it:
 | dracut | the `.note.dlopen` section | any |
 
 Warnings go to standard error and do not change the exit code.
+
+## Check a root filesystem
+
+```sh
+./dlnote check --root /path/to/rootfs
+```
+
+`check` reads the `DT_NEEDED` entries and the dlopen notes of every ELF file
+under the directory, and reports the libraries that the directory does not
+provide:
+
+```
+missing: /usr/bin/foo needs libbar.so.1
+warning: /usr/lib64/libsystemd.so.0.45.0 needs libgcrypt.so.20 (dlopen, suggested, feature gcrypt); loaded by /usr/bin/foo and 25 more
+checked 257 executables and 259 libraries: 1 missing, 1 warnings
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No executable is broken. There can be warnings. |
+| 1 | At least one executable can't load a library that it needs. |
+| 2 | The arguments are wrong, or dlnote could not check a file. |
+
+### What fails the check
+
+`check` follows each executable the way the dynamic loader does.
+
+- A missing `DT_NEEDED` library fails the check. So does a missing `required`
+  dependency.
+- A missing `recommended` or `suggested` dependency is a warning. So is anything
+  that is missing only behind such a dependency.
+- Some libraries are not loaded by any executable that `check` can see. Most are
+  plugins. `check` looks at each one alone, and what it misses is a warning. The
+  program that loads the plugin may provide the library in another way.
+
+One available soname satisfies an entry with alternatives. A library counts only
+if its ELF class, byte order and machine match the binary.
+
+`check` resolves symlinks inside the directory, as if it were `/`. It never
+follows them to the host.
+
+### What it leaves out
+
+- It reads `/etc/ld.so.conf`, but the loader reads `/etc/ld.so.cache`. A stale
+  cache goes unnoticed.
+- It ignores `LD_LIBRARY_PATH`, `/etc/ld.so.preload` and the `nodefaultlib` flag.
+- In `RPATH` and `RUNPATH`, it expands `$ORIGIN` but skips entries with `$LIB` or
+  `$PLATFORM`, and relative entries.
+- It does not look in `glibc-hwcaps` directories. These normally hold faster
+  copies of libraries that are also in the main directory.
+- It does not read the search path of musl from `/etc/ld-musl-ARCH.path`.
+- It does not check symbol versions, or that the dynamic loader itself exists.
+- It takes the first alternative that exists. If that library is broken, `check`
+  does not try the next one.
+- It skips `/dev`, `/proc` and `/sys`.
+
+A default macOS volume ignores case, so an image unpacked there can lose files
+whose names differ only in case.
 
 ## Library
 
