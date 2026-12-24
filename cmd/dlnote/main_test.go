@@ -1,0 +1,82 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"strings"
+	"testing"
+
+	"fcuny.net/dlnote/internal/elftest"
+)
+
+func write(t *testing.T, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(name, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func note(json string) elftest.Chunk {
+	return elftest.Chunk{Section: ".note.dlopen", Data: elftest.Note(binary.LittleEndian, "FDO", 0x407c0c0a, json+"\x00")}
+}
+
+func TestRun(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const deps = `[{"soname":["libfoo.so.1","libfoo.so.0"],"feature":"foo","description":"Enables foo","priority":"suggested"},{"soname":["libbar.so.2"]}]`
+	sectionOnly := note(deps)
+	sectionOnly.NoSegment = true
+	write(t, "good", elftest.File{Chunks: []elftest.Chunk{note(deps)}}.Bytes())
+	write(t, "empty", elftest.File{Chunks: []elftest.Chunk{note(`[]`)}}.Bytes())
+	write(t, "none", elftest.File{}.Bytes())
+	write(t, "hidden", elftest.File{Chunks: []elftest.Chunk{sectionOnly}}.Bytes())
+	write(t, "malformed", elftest.File{Chunks: []elftest.Chunk{note(`[{}]`)}}.Bytes())
+	write(t, "text", []byte("#!/bin/sh\n"))
+
+	const table = `  SONAME                     PRIORITY     FEATURE  DESCRIPTION
+  libfoo.so.1 | libfoo.so.0  suggested    foo      Enables foo
+  libbar.so.2                recommended  -        -
+`
+	const depsJSON = `[{"soname":["libfoo.so.1","libfoo.so.0"],"feature":"foo","description":"Enables foo","priority":"suggested"},{"soname":["libbar.so.2"],"priority":"recommended"}]`
+
+	tests := []struct {
+		args   string
+		code   int
+		stdout string // exact
+		stderr string // substring; empty means no output
+	}{
+		{"read good", 0, "good:\n" + table, ""},
+		{"read empty", 0, "empty: the dlopen note lists no dependencies\n", ""},
+		{"read none", 1, "none: no dlopen note\n", ""},
+		{"read hidden", 0, "hidden:\n" + table, "hidden: warning: no PT_NOTE"},
+		{"read malformed", 2, "", "malformed: dlopen note at offset"},
+		{"read text", 2, "", "dlnote: text: "},
+		{"read missing", 2, "", "dlnote: missing: no such file"},
+		{"read none good", 1, "none: no dlopen note\ngood:\n" + table, ""},
+		{"read missing none", 2, "none: no dlopen note\n", "missing"},
+		{"read --json good", 0, `{"file":"good","notes":1,"deps":` + depsJSON + `,"warnings":[]}` + "\n", ""},
+		{"read --json empty none", 1, `{"file":"empty","notes":1,"deps":[],"warnings":[]}
+{"file":"none","notes":0,"deps":[],"warnings":[]}
+`, ""},
+		{"read", 2, "", "at least one binary"},
+		{"read --bad good", 2, "", "not defined"},
+		{"read --help", 0, usage, ""},
+		{"--help", 0, usage, ""},
+		{"", 2, "", "usage:"},
+		{"write good", 2, "", `unknown command "write"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.args, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(strings.Fields(tt.args), &stdout, &stderr); code != tt.code {
+				t.Errorf("exit code %d, want %d", code, tt.code)
+			}
+			if stdout.String() != tt.stdout {
+				t.Errorf("stdout:\n%s\nwant:\n%s", &stdout, tt.stdout)
+			}
+			if tt.stderr == "" && stderr.Len() > 0 || !strings.Contains(stderr.String(), tt.stderr) {
+				t.Errorf("stderr %q, want %q", &stderr, tt.stderr)
+			}
+		})
+	}
+}
