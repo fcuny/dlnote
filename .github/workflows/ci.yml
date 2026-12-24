@@ -57,6 +57,7 @@ jobs:
           sudo apt-get install -yq --no-install-recommends clang lld python3-pyelftools libdw1t64
 
       - name: Compare with the reference tools
-        run: go test -v -run '^TestReference' .
-        env:
-          DLNOTE_REFERENCE_TESTS: "1" # fail if a tool is missing
+        # systemd-analyze parses ELF files in a new user and mount namespace.
+        # AppArmor on Ubuntu blocks that for normal users, so run it as root.
+        # The variable makes the tests fail if a tool is missing.
+        run: go test -v -run '^TestReference' -exec 'sudo DLNOTE_REFERENCE_TESTS=1' .
