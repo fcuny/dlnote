@@ -55,13 +55,17 @@ Warnings go to standard error and do not change the exit code.
 
 `check` reads the `DT_NEEDED` entries and the dlopen notes of every ELF file
 under the directory, and reports the libraries that the directory does not
-provide:
+provide. It prints one line per library, and names the files that matter most:
 
 ```
-missing: /usr/bin/foo needs libbar.so.1
-warning: /usr/lib64/libsystemd.so.0.45.0 needs libgcrypt.so.20 (dlopen, suggested, feature gcrypt); loaded by /usr/bin/foo and 25 more
+missing: libbar.so.1, needed by /usr/bin/foo
+warning: libgcrypt.so.20 (dlopen, suggested), needed by /usr/bin/bar, /usr/bin/foo, /usr/lib64/libsystemd.so.0.45.0 and 4 more
 checked 257 executables and 259 libraries: 1 missing, 1 warnings
 ```
+
+`--json` prints one JSON object instead. It has every file, the features and
+priorities from the dlopen notes, and the executables that load each file. It
+also lists the files that `check` could not read, under `errors`.
 
 | Exit code | Meaning |
 |---|---|
@@ -86,6 +90,21 @@ if its ELF class, byte order and machine match the binary.
 
 `check` resolves symlinks inside the directory, as if it were `/`. It never
 follows them to the host.
+
+### Ignore what does not matter
+
+Some images carry files for another system, or get libraries from the host:
+
+```sh
+./dlnote check --root rootfs --skip /opt/packages --provided 'libnvidia-*' --provided libcuda.so.1
+```
+
+- `--skip DIR` ignores a directory inside the root. `check` does not check its
+  files, or use them to provide libraries. The directory must exist.
+- `--provided SONAME` accepts that a library is missing. It takes a pattern, where
+  `*` matches any characters.
+
+You can give both options several times.
 
 ### What it leaves out
 
