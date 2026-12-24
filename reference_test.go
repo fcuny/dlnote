@@ -16,8 +16,7 @@ import (
 
 // TestReferenceTools builds shared libraries with the macro from systemd, and
 // compares Read with dlopen-notes and systemd-analyze. It needs clang, lld,
-// pyelftools and systemd-analyze, and is skipped without them. README.md says
-// how to run it.
+// pyelftools and systemd-analyze. README.md says how to run it.
 func TestReferenceTools(t *testing.T) {
 	needReferenceTools(t)
 	want := []Dep{
@@ -110,15 +109,22 @@ func TestReferenceWarnings(t *testing.T) {
 	}
 }
 
+// needReferenceTools skips the test if a tool is missing. If
+// DLNOTE_REFERENCE_TESTS is set, as in CI, it fails the test instead, so that
+// the comparison can't stop running unnoticed.
 func needReferenceTools(t *testing.T) {
 	t.Helper()
+	missing := t.Skipf
+	if os.Getenv("DLNOTE_REFERENCE_TESTS") != "" {
+		missing = t.Fatalf
+	}
 	for _, tool := range []string{"clang", "ld.lld", "systemd-analyze"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skip(err)
+			missing("%v", err)
 		}
 	}
 	if out, err := exec.Command("python3", "-c", "import elftools").CombinedOutput(); err != nil {
-		t.Skipf("no pyelftools: %v\n%s", err, out)
+		missing("no pyelftools: %v\n%s", err, out)
 	}
 }
 

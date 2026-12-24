@@ -155,11 +155,12 @@ adds the note header and the trailing NUL.
 
 ## Tests
 
-`go test ./...` runs everything except the comparison with the reference tools,
-which needs clang, lld, pyelftools and systemd. On macOS,
+`go test ./...` skips the comparison with the reference tools if clang, lld,
+pyelftools or systemd is missing. Set `DLNOTE_REFERENCE_TESTS=1` to make a
+missing tool fail the tests, as CI does. On macOS,
 [c2vm](https://github.com/fcuny/c2vm) runs it in a Fedora VM:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o dlnote.test .
-c2vm boot -cpus 4 -memory 4096 -v .:/src fedora -- sh -c 'dnf -yq install clang lld python3-pyelftools systemd && cd /src && ./dlnote.test -test.v -test.run TestReference'
+c2vm boot -cpus 4 -memory 4096 -v .:/src fedora -- sh -c 'dnf -yq install clang lld python3-pyelftools systemd && cd /src && DLNOTE_REFERENCE_TESTS=1 ./dlnote.test -test.v -test.run TestReference'
 ```
