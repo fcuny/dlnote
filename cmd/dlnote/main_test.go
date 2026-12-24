@@ -154,10 +154,18 @@ checked 1 executables and 1 libraries: 0 missing, 1 warnings
 		{"--root unreadable", 2, `missing: liba.so, needed by /bin/a
 checked 1 executables and 0 libraries: 1 missing, 0 warnings
 `, "dlnote: /bin/bad-note: dlopen note"},
+		{"--root missing --provided libb.* --provided libc.so", 0, "checked 2 executables and 1 libraries: 0 missing, 0 warnings\n", ""},
+		{"--root missing --skip /lib", 1, `missing: liba.so, needed by /bin/a, /bin/b
+missing: libb.so, needed by /bin/a
+checked 2 executables and 0 libraries: 2 missing, 0 warnings
+`, ""},
+		{"--root missing --skip /nowhere", 2, "", "skip: /nowhere: "},
+		{"--root missing --skip=", 2, "", "empty value"},
+		{"--root missing --provided [", 2, "", "pattern"},
 		{"--root empty", 2, "", "no ELF executable or library"},
 		{"--root nowhere", 2, "", "no such file"},
 		{"--root good/bin/a", 2, "", "not a directory"},
-		{"--root good good", 2, "", "no other argument"},
+		{"--root good good", 2, "", "takes only options"},
 		{"good", 2, "", "needs --root DIR"},
 		{"", 2, "", "needs --root DIR"},
 		{"--help", 0, usage, ""},

@@ -208,7 +208,7 @@ func TestRun(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, err := Run(tt.fs)
+			r, err := Run(tt.fs, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +231,7 @@ func TestRunErrors(t *testing.T) {
 		"bin/stripped":  elfFile(stripped),
 		"bin/object":    elfFile(elftest.File{Type: elf.ET_REL}),
 		"bin/short":     text("\x7f"),
-	})
+	}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestRunErrors(t *testing.T) {
 
 func TestRunNothingToCheck(t *testing.T) {
 	for _, fsys := range []fs.FS{fstest.MapFS{}, fstest.MapFS{"etc/passwd": text("root")}, os.DirFS("/does/not/exist")} {
-		if r, err := Run(fsys); err == nil {
+		if r, err := Run(fsys, Options{}); err == nil {
 			t.Errorf("got %+v, want an error", r)
 		}
 	}
@@ -293,7 +293,7 @@ func TestRunStaysInRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	r, err := Run(root.FS())
+	r, err := Run(root.FS(), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestRunGroups(t *testing.T) {
 		"bin/c":      file("exe liby.so"),
 		"bin/d":      file("exe", `[{"soname":["liby.so"]}]`),
 		"lib/z/p.so": file("libx.so liby.so"),
-	})
+	}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,11 +348,67 @@ func TestErrorPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	r, err := Run(root.FS())
+	r, err := Run(root.FS(), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(r.Errors) != 1 || r.Errors[0].Error() != "/a/locked: permission denied" {
 		t.Errorf("got %q", r.Errors)
+	}
+}
+
+func TestRunOptions(t *testing.T) {
+	fsys := fstest.MapFS{
+		"bin/a":          file("exe libgpu.so.1", `[{"soname":["libx.so.2","libx.so.1"],"priority":"required"}]`),
+		"opt/pkg/b":      file("exe libb.so"),
+		"opt/pkg/c.so":   file("libc.so"),
+		"opt/pkgs/d":     file("exe libd.so"),
+		"link":           link("/opt/pkg"),
+		"etc/ld.so.conf": text("/opt/pkg"),
+	}
+	all := []string{
+		"fail /opt/pkg/b libb.so /opt/pkg/b", "fail /opt/pkgs/d libd.so /opt/pkgs/d", "fail /bin/a libgpu.so.1 /bin/a",
+		"fail /bin/a libx.so.2|libx.so.1 /bin/a", "warn /opt/pkg/c.so libc.so ",
+	}
+	tests := []struct {
+		name string
+		opts Options
+		want []string
+	}{
+		{"none", Options{}, all},
+		{"skip", Options{Skip: []string{"/opt/pkg"}}, all[1:4]},
+		{"skip without a slash", Options{Skip: []string{"opt/pkg/"}}, all[1:4]},
+		{"skip through a symlink", Options{Skip: []string{"/link"}}, all[1:4]},
+		{"skip twice", Options{Skip: []string{"/opt", "/opt/pkg"}}, all[2:4]},
+		{"provided", Options{Provided: []string{"libgpu.so.1", "libb.so"}}, []string{all[1], all[3], all[4]}},
+		{"one alternative is provided", Options{Provided: []string{"libx.so.1"}}, []string{all[0], all[1], all[2], all[4]}},
+		{"provided pattern", Options{Provided: []string{"lib[a-z]*"}}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := Run(fsys, tt.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := summary(r); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got  %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+
+	// A skipped library does not provide anything.
+	skipped := fstest.MapFS{"bin/a": file("exe liba.so"), "usr/lib/liba.so": file("")}
+	r, err := Run(skipped, Options{Skip: []string{"/usr/lib"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := summary(r), []string{"fail /bin/a liba.so /bin/a"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	for _, opts := range []Options{{Skip: []string{"/missing"}}, {Provided: []string{"lib["}}, {Skip: []string{"/"}}} {
+		if r, err := Run(fsys, opts); err == nil {
+			t.Errorf("%+v: got %+v, want an error", opts, r)
+		}
 	}
 }

@@ -68,6 +68,16 @@ func (f File) compare(other File) int {
 	)
 }
 
+// Options changes what Run checks.
+type Options struct {
+	// Skip lists directories inside the root that Run ignores. It does not
+	// check their files, or use them to provide libraries.
+	Skip []string
+	// Provided has patterns, in the syntax of path.Match, for the sonames of
+	// libraries that something outside the root provides.
+	Provided []string
+}
+
 // Run checks every ELF executable and library in fsys.
 //
 // It follows each executable the way the dynamic loader does, through its
@@ -80,13 +90,30 @@ func (f File) compare(other File) int {
 // they miss is a warning.
 //
 // Run returns an error if it can't check fsys at all.
-func Run(fsys fs.FS) (*Report, error) {
+func Run(fsys fs.FS, opts Options) (*Report, error) {
+	for _, pattern := range opts.Provided {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return nil, fmt.Errorf("pattern %q: %w", pattern, err)
+		}
+	}
+	// These hold no files in an image, and reading them on a running system
+	// can block.
+	skip := map[string]bool{"dev": true, "proc": true, "sys": true}
+	for _, dir := range opts.Skip {
+		resolved, err := resolve(fsys, dir)
+		if err != nil {
+			return nil, fmt.Errorf("skip: %w", fileError(strings.TrimPrefix(dir, "/"), err))
+		}
+		skip[resolved] = true
+	}
 	c := &checker{
-		fsys:    fsys,
-		objects: map[string]*object{},
-		lookups: map[string]*object{},
-		reached: map[*object]bool{},
-		missing: map[string]*missing{},
+		fsys:     fsys,
+		skip:     skip,
+		provided: opts.Provided,
+		objects:  map[string]*object{},
+		lookups:  map[string]*object{},
+		reached:  map[*object]bool{},
+		missing:  map[string]*missing{},
 	}
 	var err error
 	if c.confDirs, err = ldSoConf(fsys, "/etc/ld.so.conf"); err != nil {
@@ -149,6 +176,8 @@ func (c *checker) group() []Finding {
 
 type checker struct {
 	fsys     fs.FS
+	skip     map[string]bool // directories, without symlinks
+	provided []string
 	confDirs []string
 	objects  map[string]*object // by path without symlinks
 	lookups  map[string]*object // by path before resolving symlinks
@@ -174,13 +203,8 @@ func (c *checker) readObjects() ([]error, error) {
 			errs = append(errs, fileError(name, err))
 			return nil
 		}
-		switch name {
-		case "dev", "proc", "sys":
-			// These hold no files in an image, and reading them on a running
-			// system can block.
-			if d.IsDir() {
-				return fs.SkipDir
-			}
+		if d.IsDir() && c.skip[name] {
+			return fs.SkipDir
 		}
 		if !d.Type().IsRegular() {
 			return nil
@@ -317,6 +341,9 @@ func (c *checker) checkAlone(o *object) {
 // report records a missing dependency. Several executables can load the same
 // library, so it merges reports that differ only in the executable.
 func (c *checker) report(o *object, d dlnote.Dep, warning bool, executable *object) {
+	if slices.ContainsFunc(d.Soname, c.isProvided) {
+		return
+	}
 	key := fmt.Sprintf("%q %q %q %q", o.path, d.Soname, d.Feature, d.Priority)
 	m := c.missing[key]
 	if m == nil {
@@ -327,6 +354,13 @@ func (c *checker) report(o *object, d dlnote.Dep, warning bool, executable *obje
 	if executable != nil && !slices.Contains(m.Executables, "/"+executable.path) {
 		m.Executables = append(m.Executables, "/"+executable.path)
 	}
+}
+
+func (c *checker) isProvided(soname string) bool {
+	return slices.ContainsFunc(c.provided, func(pattern string) bool {
+		ok, _ := path.Match(pattern, soname) // Run has checked the pattern
+		return ok
+	})
 }
 
 // lookup searches for a library in the same order as ld.so(8). It also returns

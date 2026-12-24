@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,11 +17,14 @@ import (
 func runCheck(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("check", flag.ContinueOnError)
 	dir := flags.String("root", "", "")
+	var opts check.Options
+	flags.Func("skip", "", appendTo(&opts.Skip))
+	flags.Func("provided", "", appendTo(&opts.Provided))
 	if code, ok := parseFlags(flags, args, stdout, stderr); !ok {
 		return code
 	}
 	if *dir == "" || flags.NArg() > 0 {
-		fmt.Fprintf(stderr, "dlnote: check needs --root DIR and no other argument\n%s", usage)
+		fmt.Fprintf(stderr, "dlnote: check needs --root DIR and takes only options\n%s", usage)
 		return exitError
 	}
 
@@ -32,7 +36,7 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	defer root.Close()
-	report, err := check.Run(root.FS())
+	report, err := check.Run(root.FS(), opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "dlnote: %s: %s\n", *dir, printable(err.Error()))
 		return exitError
@@ -59,6 +63,18 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		code = exitError
 	}
 	return code
+}
+
+// appendTo makes a flag that can be given several times. An empty value is a
+// mistake, such as an unset variable in a script.
+func appendTo(list *[]string) func(string) error {
+	return func(s string) error {
+		if s == "" {
+			return errors.New("empty value")
+		}
+		*list = append(*list, s)
+		return nil
+	}
 }
 
 // maxFiles is the number of files that the text output names for a library.
