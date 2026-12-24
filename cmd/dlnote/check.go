@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 func runCheck(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("check", flag.ContinueOnError)
 	dir := flags.String("root", "", "")
+	asJSON := flags.Bool("json", false, "")
 	var opts check.Options
 	flags.Func("skip", "", appendTo(&opts.Skip))
 	flags.Func("provided", "", appendTo(&opts.Provided))
@@ -42,27 +45,56 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	code, warnings := exitOK, 0
-	var out strings.Builder
-	for _, f := range report.Findings {
-		if f.Warning {
-			warnings++
-		} else {
-			code = exitMissing
-		}
-		printFinding(&out, f)
+	write := printReport
+	if *asJSON {
+		write = printJSON
 	}
-	fmt.Fprintf(&out, "checked %d executables and %d libraries: %d missing, %d warnings\n",
-		report.Executables, report.Libraries, len(report.Findings)-warnings, warnings)
-	if _, err := io.WriteString(stdout, out.String()); err != nil {
+	if err := write(stdout, report); err != nil {
 		fmt.Fprintf(stderr, "dlnote: %v\n", err)
 		return exitError
 	}
 	for _, err := range report.Errors {
 		fmt.Fprintf(stderr, "dlnote: %s\n", printable(err.Error()))
-		code = exitError
 	}
-	return code
+	switch {
+	case len(report.Errors) > 0:
+		return exitError
+	case len(report.Findings) > 0 && !report.Findings[0].Warning: // failures come first
+		return exitMissing
+	}
+	return exitOK
+}
+
+func printJSON(w io.Writer, r *check.Report) error {
+	out := struct {
+		check.Report
+		Errors []string `json:"errors"`
+	}{Report: *r}
+	for _, err := range r.Errors {
+		out.Errors = append(out.Errors, err.Error())
+	}
+	// Names from the image can hold invalid UTF-8.
+	b, err := json.Marshal(out, jsontext.AllowInvalidUTF8(true))
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+func printReport(w io.Writer, r *check.Report) error {
+	var out strings.Builder
+	warnings := 0
+	for _, f := range r.Findings {
+		if f.Warning {
+			warnings++
+		}
+		printFinding(&out, f)
+	}
+	fmt.Fprintf(&out, "checked %d executables and %d libraries: %d missing, %d warnings\n",
+		r.Executables, r.Libraries, len(r.Findings)-warnings, warnings)
+	_, err := io.WriteString(w, out.String())
+	return err
 }
 
 // appendTo makes a flag that can be given several times. An empty value is a

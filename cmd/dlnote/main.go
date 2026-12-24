@@ -17,7 +17,7 @@ import (
 )
 
 const usage = `usage: dlnote read [--json] BINARY...
-       dlnote check --root DIR [--skip DIR]... [--provided SONAME]...
+       dlnote check --root DIR [--json] [--skip DIR]... [--provided SONAME]...
 
 read prints the dlopen notes of each binary. Warnings and errors go to
 standard error.
@@ -32,6 +32,7 @@ standard error.
 check reports the libraries that the binaries under DIR need and that DIR does
 not provide. DIR is the root directory of a system or of an unpacked image.
 
+  --json             print one JSON object, with every file that needs a library
   --skip DIR         ignore a directory; the path is inside the root
   --provided SONAME  accept that a library is missing, because something else
                      provides it; can be a pattern, such as 'libnvidia-*'

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	json "encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,6 +106,7 @@ func TestRunCheck(t *testing.T) {
 		"missing/lib/liba.so":     lib("libc.so"),
 		"required/bin/a":          dlopen(exe(), `[{"soname":["libx.so.1"],"priority":"required"}]`),
 		"hostile/bin/a\x1b[2J":    exe("lib\x1b[31m.so"),
+		"invalid/bin/a":           exe("lib\xff.so"),
 		"unreadable/bin/a":        exe("liba.so"),
 		"many/bin/a":              dlopen(exe(), `[{"soname":["liba.so"],"feature":"x"},{"soname":["liba.so"],"feature":"y"}]`),
 		"many/bin/b":              dlopen(exe(), `[{"soname":["liba.so"]}]`),
@@ -162,6 +164,19 @@ checked 2 executables and 0 libraries: 2 missing, 0 warnings
 		{"--root missing --skip /nowhere", 2, "", "skip: /nowhere: "},
 		{"--root missing --skip=", 2, "", "empty value"},
 		{"--root missing --provided [", 2, "", "pattern"},
+		{"--root good --json", 0, `{"executables":1,"libraries":1,"findings":[],"errors":[]}` + "\n", ""},
+		{"--root missing --json", 1, `{"executables":2,"libraries":1,"findings":[` +
+			`{"soname":["libb.so"],"warning":false,"files":[{"path":"/bin/a","warning":false,"executables":["/bin/a"]}]},` +
+			`{"soname":["libc.so"],"warning":false,"files":[{"path":"/lib/liba.so","warning":false,"executables":["/bin/a","/bin/b"]}]}` +
+			`],"errors":[]}` + "\n", ""},
+		{"--root warnings --json", 0, `{"executables":1,"libraries":1,"findings":[` +
+			`{"soname":["liba.so"],"warning":true,"files":[{"path":"/lib/plugin.so","warning":true,"executables":[]}]},` +
+			`{"soname":["libx.so.2","libx.so.1"],"warning":true,"files":[{"path":"/bin/a","warning":true,"feature":"x","priority":"recommended","executables":["/bin/a"]}]}` +
+			`],"errors":[]}` + "\n", ""},
+		{"--root invalid --json", 1, `{"executables":1,"libraries":0,"findings":[` +
+			`{"soname":["lib` + "\uFFFD" + `.so"],"warning":false,"files":[{"path":"/bin/a","warning":false,"executables":["/bin/a"]}]}` +
+			`],"errors":[]}` + "\n", ""},
+		{"--root empty --json", 2, "", "no ELF executable or library"},
 		{"--root empty", 2, "", "no ELF executable or library"},
 		{"--root nowhere", 2, "", "no such file"},
 		{"--root good/bin/a", 2, "", "not a directory"},
@@ -183,5 +198,32 @@ checked 2 executables and 0 libraries: 2 missing, 0 warnings
 				t.Errorf("stderr %q, want %q", &stderr, tt.stderr)
 			}
 		})
+	}
+}
+
+// TestRunCheckJSONErrors checks that the findings survive an unreadable file.
+func TestRunCheckJSONErrors(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("bin", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, "bin/a", elftest.File{Dynamic: &elftest.Dynamic{PIE: true, Needed: []string{"liba.so"}}}.Bytes())
+	write(t, "bin/b", elftest.File{Chunks: []elftest.Chunk{note(`null`)}}.Bytes())
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"check", "--root", ".", "--json"}, &stdout, &stderr); code != exitError {
+		t.Errorf("exit code %d, want %d", code, exitError)
+	}
+	var got struct {
+		Findings []struct{ Soname []string }
+		Errors   []string
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got, json.MatchCaseInsensitiveNames(true)); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Findings) != 1 || got.Findings[0].Soname[0] != "liba.so" {
+		t.Errorf("findings %+v, want liba.so", got.Findings)
+	}
+	if len(got.Errors) != 1 || !strings.HasPrefix(got.Errors[0], "/bin/b: ") || !strings.Contains(stderr.String(), got.Errors[0]) {
+		t.Errorf("errors %q and stderr %q, want one error for /bin/b in both", got.Errors, &stderr)
 	}
 }
