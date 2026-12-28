@@ -61,12 +61,13 @@ jobs:
           cache: false
 
       # The go line sets behaviour defaults through GODEBUG, so a newer
-      # toolchain alone keeps the old defaults.
+      # toolchain alone keeps the old defaults. Drop the toolchain line too: once
+      # the go line matches it, go vet fails and asks for go mod tidy.
       - name: Raise the go line to the installed version
         if: matrix.go-line == 'raised'
         run: |
           version=$(go env GOVERSION)
-          go mod edit -go="${version#go}"
+          go mod edit -go="${version#go}" -toolchain=none
           grep '^go ' go.mod
 
       # An upgraded module can require a newer go line than go.mod names, and
